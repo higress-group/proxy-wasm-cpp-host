@@ -310,7 +310,7 @@ Word set_shared_data(Word key_ptr, Word key_size, Word value_ptr, Word value_siz
 Word register_shared_queue(Word queue_name_ptr, Word queue_name_size, Word token_ptr) {
   auto *context = contextOrEffectiveContext();
   auto queue_name = context->wasmVm()->getMemory(queue_name_ptr, queue_name_size);
-  if (!queue_name) {
+  if (!queue_name || !context->wasmVm()->getMemory(token_ptr, sizeof(uint32_t))) {
     return WasmResult::InvalidMemoryAccess;
   }
   uint32_t token;

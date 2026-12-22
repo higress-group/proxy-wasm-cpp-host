@@ -219,7 +219,7 @@ WasmResult ContextBase::registerSharedQueue(std::string_view queue_name,
   // root.
   *token_ptr = getGlobalSharedQueue().registerQueue(wasm_->vm_id(), queue_name,
                                                     isRootContext() ? id_ : parent_context_id_,
-                                                    wasm_->callOnThreadFunction(), wasm_->vm_key());
+                                                    wasm_->callOnThreadFunction(), *wasm_);
   return WasmResult::Ok;
 }
 
@@ -438,7 +438,7 @@ void ContextBase::onRedisCallResponse(uint32_t token, uint32_t status, uint32_t 
 }
 
 void ContextBase::onQueueReady(uint32_t token) {
-  if (!isFailed() && wasm_->on_queue_ready_) {
+  if (!isFailed() && !destroyed_ && wasm_->on_queue_ready_) {
     DeferAfterCallActions actions(this);
     wasm_->on_queue_ready_(this, id_, token);
   }
@@ -495,6 +495,11 @@ void ContextBase::onDelete() {
   if (in_vm_context_created_ && !isFailed() && wasm_->on_delete_) {
     DeferAfterCallActions actions(this);
     wasm_->on_delete_(this, id_);
+    // The guest has deleted this root, so onQueueReady must skip it when `actions` runs deferred
+    // notifications.
+    if (isRootContext()) {
+      destroyed_ = true;
+    }
   }
 }
 

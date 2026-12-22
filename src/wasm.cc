@@ -32,6 +32,7 @@
 #include "include/proxy-wasm/signature_util.h"
 #include "include/proxy-wasm/vm_id_handle.h"
 #include "src/hash.h"
+#include "src/shared_queue.h"
 
 namespace proxy_wasm {
 
@@ -263,6 +264,7 @@ WasmBase::~WasmBase() {
   root_contexts_.clear();
   pending_done_.clear();
   pending_delete_.clear();
+  getGlobalSharedQueue().releaseRegistrant(this);
 }
 
 bool WasmBase::load(const std::string &code, bool allow_precompiled) {

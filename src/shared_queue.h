@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <memory>
 #include <mutex>
 
 #include "include/proxy-wasm/wasm.h"
@@ -24,20 +25,33 @@ class SharedQueue {
 public:
   SharedQueue(bool register_vm_id_callback = true);
 
+  // Makes root context `context_id` of `wasm` the receiver of the queue's onQueueReady
+  // notifications and returns the queue token. `call_on_thread` runs the notifications on the
+  // thread that owns `wasm`; the first one passed for a VM serves all queues of that VM. A new
+  // receiver is notified once per item already queued.
   uint32_t registerQueue(std::string_view vm_id, std::string_view queue_name, uint32_t context_id,
-                         CallOnThreadFunction call_on_thread, std::string_view vm_key);
+                         CallOnThreadFunction call_on_thread, WasmBase &wasm);
   uint32_t resolveQueue(std::string_view vm_id, std::string_view queue_name);
   WasmResult dequeue(uint32_t token, std::string *data);
   WasmResult enqueue(uint32_t token, std::string_view value);
 
+  // Drops the callback and the weak reference held for `wasm`. The queues it registered keep their
+  // items.
+  void releaseRegistrant(const WasmBase *wasm);
   void deleteByVmId(std::string_view vm_id);
   uint32_t nextQueueToken();
 
 private:
-  struct Queue {
-    std::string vm_key;
-    uint32_t context_id;
+  // A VM that registered queues. Several generations of one vm_key can be alive on a thread, so
+  // the VM is held by instance, not looked up by key.
+  struct Registrant {
+    std::weak_ptr<WasmBase> wasm;
     CallOnThreadFunction call_on_thread;
+  };
+
+  struct Queue {
+    std::weak_ptr<const Registrant> registrant;
+    uint32_t context_id = 0;
     std::deque<std::string> queue;
   };
 
@@ -59,6 +73,9 @@ private:
   std::unordered_map<std::pair<std::string, std::string>, uint32_t, pair_hash> queue_tokens_;
   // token -> queue
   std::unordered_map<uint32_t, Queue> queues_;
+  // VM -> the registrant shared by all queues of that VM. Queues only hold it weakly, so removing
+  // an entry drops the callback and the reference to the VM while the queues live on.
+  std::unordered_map<const WasmBase *, std::shared_ptr<const Registrant>> registrants_;
 };
 
 SharedQueue &getGlobalSharedQueue();

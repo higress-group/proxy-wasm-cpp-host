@@ -20,6 +20,12 @@
 
 #include "gtest/gtest.h"
 
+#include "include/proxy-wasm/exports.h"
+#if defined(PROXY_WASM_HOST_ENGINE_NULL)
+#include "include/proxy-wasm/null.h"
+#include "include/proxy-wasm/null_plugin.h"
+#endif
+
 #include "test/utility.h"
 
 #include "src/wasm.h"
@@ -257,6 +263,166 @@ public:
   void trace(std::string_view /*message*/) override {}
   void error(std::string_view /*message*/) override {}
 };
+
+using QueueDeliveries = std::vector<std::pair<const WasmBase *, SharedQueueDequeueToken>>;
+
+// The queue notifications of one VM. They run inline, unless `defer` holds them in `pending` until
+// drain() runs them, as a worker's dispatcher would.
+struct QueueObservations {
+  bool defer = false;
+  size_t posted = 0;
+  std::vector<std::function<void()>> pending;
+  // The VM and token of each onQueueReady call, and the id of the root context that received it.
+  QueueDeliveries deliveries;
+  std::vector<uint32_t> roots;
+  // With `dequeue_one`, each onQueueReady call moves one item to `dequeued`.
+  bool dequeue_one = false;
+  std::vector<std::string> dequeued;
+
+  void drain() {
+    for (auto &callback : std::exchange(pending, {})) {
+      callback();
+    }
+  }
+};
+
+class QueueRecordingContext : public TestContext {
+public:
+  QueueRecordingContext(WasmBase *wasm, const std::shared_ptr<PluginBase> &plugin,
+                        std::shared_ptr<QueueObservations> observations)
+      : TestContext(wasm, plugin), observations_(std::move(observations)) {}
+
+  void onQueueReady(SharedQueueDequeueToken token) override {
+    const DeferAfterCallActions actions(this); // As in ContextBase::onQueueReady().
+    observations_->deliveries.emplace_back(wasm(), token);
+    observations_->roots.push_back(id());
+    std::string item;
+    if (observations_->dequeue_one && dequeueSharedQueue(token, &item) == WasmResult::Ok) {
+      observations_->dequeued.push_back(item);
+    }
+  }
+
+private:
+  std::shared_ptr<QueueObservations> observations_;
+};
+
+class QueueRecordingWasm : public TestWasm {
+public:
+  QueueRecordingWasm(std::unique_ptr<WasmVm> wasm_vm, std::string_view vm_id,
+                     std::string_view vm_key = "")
+      : TestWasm(std::move(wasm_vm), {}, vm_id, "", vm_key) {}
+
+  QueueRecordingWasm(const std::shared_ptr<WasmHandleBase> &base_wasm_handle,
+                     const WasmVmFactory &factory)
+      : TestWasm(base_wasm_handle, factory) {}
+
+  ContextBase *createRootContext(const std::shared_ptr<PluginBase> &plugin) override {
+    return new QueueRecordingContext(this, plugin, observations);
+  }
+
+  CallOnThreadFunction callOnThreadFunction() override {
+    return [observations = observations](const std::function<void()> &callback) {
+      ++observations->posted;
+      if (observations->defer) {
+        observations->pending.push_back(callback);
+      } else {
+        callback();
+      }
+    };
+  }
+
+  // Shared, because a test can look at it after the VM is destroyed.
+  const std::shared_ptr<QueueObservations> observations = std::make_shared<QueueObservations>();
+};
+
+struct ScopedWasmCacheCleanup {
+  ScopedWasmCacheCleanup() { clearWasmCachesForTesting(); }
+  ~ScopedWasmCacheCleanup() { clearWasmCachesForTesting(); }
+};
+
+// Registers a queue as a guest call on `context` would. The call's after-call actions run once it
+// has returned.
+WasmResult registerSharedQueueInCall(ContextBase *context, std::string_view queue_name,
+                                     SharedQueueDequeueToken *token_ptr) {
+  const DeferAfterCallActions actions(context);
+  const SaveRestoreContext saved_context(context);
+  return context->registerSharedQueue(queue_name, token_ptr);
+}
+
+// Counts live allocations, so that a test can tell when an allocate_shared block is freed.
+template <typename T> struct CountingAllocator {
+  using value_type = T;
+  explicit CountingAllocator(std::shared_ptr<size_t> live) : live(std::move(live)) {}
+  template <typename U> CountingAllocator(const CountingAllocator<U> &other) : live(other.live) {}
+  T *allocate(size_t count) {
+    ++*live;
+    return std::allocator<T>().allocate(count);
+  }
+  void deallocate(T *ptr, size_t count) {
+    --*live;
+    std::allocator<T>().deallocate(ptr, count);
+  }
+  template <typename U> bool operator==(const CountingAllocator<U> &other) const {
+    return live == other.live;
+  }
+  template <typename U> bool operator!=(const CountingAllocator<U> &other) const {
+    return live != other.live;
+  }
+  std::shared_ptr<size_t> live;
+};
+
+// Two generations of one worker VM. A root of `older` registered the queue, then a rebuild made
+// `newer` the current VM of the thread.
+struct QueueGenerations {
+  const std::string_view queue_name = "shared-queue";
+  SharedQueueDequeueToken token = 0;
+  // Holds the vm_id, and with it the queue, until the end of the test.
+  std::shared_ptr<WasmHandleBase> base;
+  std::shared_ptr<PluginHandleBase> older;
+  std::shared_ptr<PluginHandleBase> newer;
+  std::shared_ptr<QueueObservations> older_obs;
+  std::shared_ptr<QueueObservations> newer_obs;
+  ContextBase *older_root = nullptr;
+  ContextBase *newer_root = nullptr;
+};
+
+void buildQueueGenerations(const std::string &engine, QueueGenerations *gens) {
+  const std::string vm_key = "shared-queue-vm-key";
+  const auto new_vm = [engine]() { return TestVm::makeVm(engine); };
+  const auto plugin = std::make_shared<PluginBase>("plugin_name", "root_id", "vm_id", engine,
+                                                   "plugin_config", false, "plugin_key");
+  const WasmHandleFactory wasm_factory = [new_vm](std::string_view key) {
+    return std::make_shared<WasmHandleBase>(
+        std::make_shared<QueueRecordingWasm>(new_vm(), "vm_id", key));
+  };
+  const WasmHandleCloneFactory clone_factory =
+      [new_vm](const std::shared_ptr<WasmHandleBase> &base_wasm_handle) {
+        return std::make_shared<WasmHandleBase>(
+            std::make_shared<QueueRecordingWasm>(base_wasm_handle, new_vm));
+      };
+  gens->base = createWasm(vm_key, readTestWasmFile("abi_export.wasm"), plugin, wasm_factory,
+                          clone_factory, false);
+  ASSERT_TRUE(gens->base && gens->base->wasm());
+  gens->older =
+      getOrCreateThreadLocalPlugin(gens->base, plugin, clone_factory, makePluginHandleFactory());
+  ASSERT_TRUE(gens->older && gens->older->wasm());
+  gens->older_obs = dynamic_cast<QueueRecordingWasm &>(*gens->older->wasm()).observations;
+  gens->older_root = gens->older->wasm()->getRootContext(plugin, false);
+  ASSERT_NE(gens->older_root, nullptr);
+  ASSERT_EQ(registerSharedQueueInCall(gens->older_root, gens->queue_name, &gens->token),
+            WasmResult::Ok);
+
+  gens->older->wasm()->setShouldRebuild(true);
+  ASSERT_TRUE(gens->older->rebuild(gens->newer));
+  ASSERT_TRUE(gens->newer && gens->newer->wasm());
+  ASSERT_EQ(getThreadLocalWasm(vm_key), gens->newer->wasmHandle());
+  gens->newer_obs = dynamic_cast<QueueRecordingWasm &>(*gens->newer->wasm()).observations;
+  gens->newer_root = gens->newer->wasm()->getRootContext(plugin, false);
+  ASSERT_NE(gens->newer_root, nullptr);
+  // Each VM numbers its contexts from the same start, so the context id does not tell the roots
+  // apart.
+  ASSERT_EQ(gens->newer_root->id(), gens->older_root->id());
+}
 
 } // namespace
 
@@ -1614,5 +1780,348 @@ TEST_P(TestVm, DoAfterVmCallActionsReentrySafe) {
   wasm->doAfterVmCallActions();
   EXPECT_EQ(count, 2);
 }
+
+// The older generation keeps receiving the notifications of the queue it registered, whichever
+// generation enqueues. Registering the queue again from the same root adds none.
+TEST_P(TestVm, SharedQueueNotifiesRegisteringGenerationAfterRebuild) {
+  const ScopedWasmCacheCleanup cache_cleanup;
+  QueueGenerations gens;
+  ASSERT_NO_FATAL_FAILURE(buildQueueGenerations(engine_, &gens));
+
+  ASSERT_EQ(gens.older_root->enqueueSharedQueue(gens.token, "from-older"), WasmResult::Ok);
+  ASSERT_EQ(gens.newer_root->enqueueSharedQueue(gens.token, "from-newer"), WasmResult::Ok);
+  EXPECT_EQ(gens.older_obs->deliveries, (QueueDeliveries{{gens.older->wasm().get(), gens.token},
+                                                         {gens.older->wasm().get(), gens.token}}));
+  EXPECT_TRUE(gens.newer_obs->deliveries.empty());
+
+  SharedQueueDequeueToken again = 0;
+  ASSERT_EQ(registerSharedQueueInCall(gens.older_root, gens.queue_name, &again), WasmResult::Ok);
+  EXPECT_EQ(again, gens.token);
+  EXPECT_EQ(gens.older_obs->posted, 2U);
+
+  std::string item;
+  EXPECT_EQ(gens.older_root->dequeueSharedQueue(gens.token, &item), WasmResult::Ok);
+  EXPECT_EQ(item, "from-older");
+  EXPECT_EQ(gens.older_root->dequeueSharedQueue(gens.token, &item), WasmResult::Ok);
+  EXPECT_EQ(item, "from-newer");
+}
+
+// Once the registering generation is destroyed, nobody is notified, not even the newer root with
+// the same context id. The item stays queued.
+TEST_P(TestVm, SharedQueueDropsNotificationForReleasedGeneration) {
+  const ScopedWasmCacheCleanup cache_cleanup;
+  QueueGenerations gens;
+  ASSERT_NO_FATAL_FAILURE(buildQueueGenerations(engine_, &gens));
+
+  const std::weak_ptr<WasmBase> older_wasm = gens.older->wasm();
+  gens.older.reset();
+  ASSERT_TRUE(older_wasm.expired());
+
+  ASSERT_EQ(gens.newer_root->enqueueSharedQueue(gens.token, "late"), WasmResult::Ok);
+  EXPECT_TRUE(gens.newer_obs->deliveries.empty());
+  EXPECT_EQ(gens.older_obs->posted, 0U);
+  std::string item;
+  EXPECT_EQ(gens.newer_root->dequeueSharedQueue(gens.token, &item), WasmResult::Ok);
+  EXPECT_EQ(item, "late");
+}
+
+// A newer generation that registers a non-empty queue is notified through its own call_on_thread
+// once per item. What is still pending for the destroyed older generation reaches nobody.
+TEST_P(TestVm, SharedQueueNotifiesNewOwnerOfNonEmptyQueue) {
+  const ScopedWasmCacheCleanup cache_cleanup;
+  QueueGenerations gens;
+  ASSERT_NO_FATAL_FAILURE(buildQueueGenerations(engine_, &gens));
+  gens.older_obs->defer = true;
+  gens.newer_obs->defer = true;
+  gens.newer_obs->dequeue_one = true;
+
+  ASSERT_EQ(gens.older_root->enqueueSharedQueue(gens.token, "first"), WasmResult::Ok);
+  ASSERT_EQ(gens.older_root->enqueueSharedQueue(gens.token, "second"), WasmResult::Ok);
+  const std::weak_ptr<WasmBase> older_wasm = gens.older->wasm();
+  gens.older.reset();
+  ASSERT_TRUE(older_wasm.expired());
+
+  SharedQueueDequeueToken newer_token = 0;
+  ASSERT_EQ(registerSharedQueueInCall(gens.newer_root, gens.queue_name, &newer_token),
+            WasmResult::Ok);
+  ASSERT_EQ(newer_token, gens.token);
+  EXPECT_EQ(gens.older_obs->pending.size(), 2U);
+  EXPECT_EQ(gens.newer_obs->pending.size(), 2U);
+
+  gens.older_obs->drain();
+  EXPECT_TRUE(gens.older_obs->deliveries.empty());
+  EXPECT_TRUE(gens.newer_obs->deliveries.empty());
+  gens.newer_obs->drain();
+  EXPECT_EQ(gens.newer_obs->deliveries, (QueueDeliveries{{gens.newer->wasm().get(), gens.token},
+                                                         {gens.newer->wasm().get(), gens.token}}));
+  EXPECT_EQ(gens.newer_obs->dequeued, (std::vector<std::string>{"first", "second"}));
+}
+
+// While both generations are alive, each is notified of the item that was queued before the
+// handover. The item enqueued after it is announced to the newer generation only.
+TEST_P(TestVm, SharedQueueHandoverWhileOlderOwnerAlive) {
+  const ScopedWasmCacheCleanup cache_cleanup;
+  QueueGenerations gens;
+  ASSERT_NO_FATAL_FAILURE(buildQueueGenerations(engine_, &gens));
+  gens.older_obs->defer = true;
+  gens.newer_obs->defer = true;
+
+  ASSERT_EQ(gens.older_root->enqueueSharedQueue(gens.token, "before"), WasmResult::Ok);
+  SharedQueueDequeueToken newer_token = 0;
+  ASSERT_EQ(registerSharedQueueInCall(gens.newer_root, gens.queue_name, &newer_token),
+            WasmResult::Ok);
+  ASSERT_EQ(newer_token, gens.token);
+  ASSERT_EQ(gens.older_root->enqueueSharedQueue(gens.token, "after"), WasmResult::Ok);
+  EXPECT_EQ(gens.older_obs->pending.size(), 1U);
+  EXPECT_EQ(gens.newer_obs->pending.size(), 2U);
+
+  gens.older_obs->drain();
+  gens.newer_obs->drain();
+  EXPECT_EQ(gens.older_obs->deliveries, (QueueDeliveries{{gens.older->wasm().get(), gens.token}}));
+  EXPECT_EQ(gens.newer_obs->deliveries, (QueueDeliveries{{gens.newer->wasm().get(), gens.token},
+                                                         {gens.newer->wasm().get(), gens.token}}));
+}
+
+// Takeover and enqueue notifications that call_on_thread runs inline during a guest call reach
+// onQueueReady only after the call has returned, so they cannot clear its stopNextIteration().
+TEST(SharedQueueOwnership, TakeoverNotificationDefersUntilCallExit) {
+  const std::string_view vm_id = "shared-queue-defer-vm-id";
+  const auto wasm = std::make_shared<QueueRecordingWasm>(nullptr, vm_id);
+  const auto &observations = wasm->observations;
+  const auto plugin = std::make_shared<PluginBase>("plugin_name", "root_id", vm_id, "",
+                                                   "plugin_config", false, "plugin_key");
+  QueueRecordingContext first(wasm.get(), plugin, observations);
+  QueueRecordingContext second(wasm.get(), plugin, observations);
+  SharedQueueDequeueToken token = 0;
+  ASSERT_EQ(registerSharedQueueInCall(&first, "name", &token), WasmResult::Ok);
+  ASSERT_EQ(first.enqueueSharedQueue(token, "before"), WasmResult::Ok);
+  ASSERT_EQ(observations->roots, (std::vector<uint32_t>{first.id()}));
+
+  SharedQueueDequeueToken second_token = 0;
+  {
+    const DeferAfterCallActions actions(&second);
+    const SaveRestoreContext saved_context(&second);
+    wasm->stopNextIteration(true);
+    EXPECT_EQ(second.registerSharedQueue("name", &second_token), WasmResult::Ok);
+    EXPECT_EQ(second.enqueueSharedQueue(token, "during"), WasmResult::Ok);
+    EXPECT_EQ(observations->posted, 3U);
+    EXPECT_EQ(observations->roots, (std::vector<uint32_t>{first.id()}));
+    EXPECT_TRUE(wasm->isNextIterationStopped());
+  }
+  EXPECT_EQ(second_token, token);
+  EXPECT_EQ(observations->roots, (std::vector<uint32_t>{first.id(), second.id(), second.id()}));
+
+  // Registering the queue again from the same root posts nothing.
+  ASSERT_EQ(registerSharedQueueInCall(&second, "name", &second_token), WasmResult::Ok);
+  EXPECT_EQ(observations->posted, 3U);
+
+  // A VM that no shared_ptr owns can take a queue over, but its notifications are dropped.
+  QueueRecordingWasm stack_wasm(nullptr, vm_id);
+  QueueRecordingContext stack_root(&stack_wasm, plugin, stack_wasm.observations);
+  EXPECT_EQ(registerSharedQueueInCall(&stack_root, "name", &second_token), WasmResult::Ok);
+  EXPECT_EQ(stack_wasm.observations->posted, 2U);
+  EXPECT_TRUE(stack_wasm.observations->deliveries.empty());
+}
+
+// ~WasmBase() frees the VM's storage at once, however many queues it owns. Those queues keep their
+// items and notify nobody, and a queue it handed over keeps notifying the new owner.
+TEST(SharedQueueOwnership, DestructionReleasesRegistrantAndPreservesTakeover) {
+  const std::string_view vm_id = "shared-queue-release-vm-id";
+  const auto plugin = std::make_shared<PluginBase>("plugin_name", "root_id", vm_id, "",
+                                                   "plugin_config", false, "plugin_key");
+  const auto live = std::make_shared<size_t>(0);
+  auto old_wasm = std::allocate_shared<QueueRecordingWasm>(
+      CountingAllocator<QueueRecordingWasm>(live), nullptr, vm_id);
+  const auto old_observations = old_wasm->observations;
+  const auto new_wasm = std::make_shared<QueueRecordingWasm>(nullptr, vm_id);
+  QueueRecordingContext new_root(new_wasm.get(), plugin, new_wasm->observations);
+  SharedQueueDequeueToken first = 0;
+  SharedQueueDequeueToken second = 0;
+  SharedQueueDequeueToken handed_over = 0;
+  {
+    QueueRecordingContext old_root(old_wasm.get(), plugin, old_observations);
+    ASSERT_EQ(registerSharedQueueInCall(&old_root, "first", &first), WasmResult::Ok);
+    ASSERT_EQ(registerSharedQueueInCall(&old_root, "second", &second), WasmResult::Ok);
+    ASSERT_EQ(registerSharedQueueInCall(&old_root, "handed-over", &handed_over), WasmResult::Ok);
+    ASSERT_EQ(old_root.enqueueSharedQueue(first, "queued"), WasmResult::Ok);
+    ASSERT_EQ(old_root.enqueueSharedQueue(second, "queued"), WasmResult::Ok);
+  }
+  SharedQueueDequeueToken new_token = 0;
+  ASSERT_EQ(registerSharedQueueInCall(&new_root, "handed-over", &new_token), WasmResult::Ok);
+  ASSERT_EQ(new_token, handed_over);
+  ASSERT_EQ(old_observations->posted, 2U);
+  ASSERT_EQ(*live, 1U);
+
+  old_wasm.reset();
+  EXPECT_EQ(*live, 0U);
+
+  for (const auto token : {first, second}) {
+    std::string item;
+    ASSERT_EQ(new_root.enqueueSharedQueue(token, "later"), WasmResult::Ok);
+    EXPECT_EQ(new_root.dequeueSharedQueue(token, &item), WasmResult::Ok);
+    EXPECT_EQ(item, "queued");
+  }
+  EXPECT_EQ(old_observations->posted, 2U);
+  ASSERT_EQ(new_root.enqueueSharedQueue(handed_over, "item"), WasmResult::Ok);
+  EXPECT_EQ(new_wasm->observations->deliveries, (QueueDeliveries{{new_wasm.get(), handed_over}}));
+}
+
+// A guest that passes an invalid token_ptr gets an error and does not take the queue over.
+TEST_P(TestVm, SharedQueueRegisterInvalidTokenPointerLeavesOwnerUntouched) {
+  const std::string_view vm_id = "shared-queue-token-ptr-vm-id";
+  const auto wasm = std::make_shared<QueueRecordingWasm>(makeVm(engine_), vm_id);
+  ASSERT_TRUE(wasm->load(readTestWasmFile("abi_export.wasm"), false));
+  ASSERT_TRUE(wasm->initialize());
+  const auto plugin = std::make_shared<PluginBase>("plugin_name", "root_id", vm_id, engine_,
+                                                   "plugin_config", false, "plugin_key");
+  QueueRecordingContext owner(wasm.get(), plugin, wasm->observations);
+  QueueRecordingContext other(wasm.get(), plugin, wasm->observations);
+  const std::string_view queue_name = "name";
+  SharedQueueDequeueToken token = 0;
+  ASSERT_EQ(registerSharedQueueInCall(&owner, queue_name, &token), WasmResult::Ok);
+  ASSERT_EQ(owner.enqueueSharedQueue(token, "before"), WasmResult::Ok);
+
+  const uint64_t name_ptr = wasm->copyString(queue_name);
+  ASSERT_NE(name_ptr, 0U);
+  {
+    const DeferAfterCallActions actions(&other);
+    const SaveRestoreContext saved_context(&other);
+    const Word result =
+        exports::register_shared_queue(Word(name_ptr), Word(queue_name.size()), Word(UINT32_MAX));
+    EXPECT_EQ(static_cast<WasmResult>(result.u64_), WasmResult::InvalidMemoryAccess);
+  }
+  ASSERT_EQ(owner.enqueueSharedQueue(token, "after"), WasmResult::Ok);
+  EXPECT_EQ(wasm->observations->roots, (std::vector<uint32_t>{owner.id(), owner.id()}));
+}
+
+#if defined(PROXY_WASM_HOST_ENGINE_NULL)
+namespace {
+
+struct NullQueueState {
+  // Posted notifications and what the roots below did, in order.
+  std::vector<std::string> events;
+  // A queue that the root "owner" registered.
+  SharedQueueDequeueToken owner_token = 0;
+};
+
+NullQueueState g_null_queue_state;
+
+void registerNullQueue(std::string_view name) {
+  SharedQueueDequeueToken token = 0;
+  EXPECT_EQ(null_plugin::proxy_register_shared_queue(name.data(), name.size(), &token),
+            WasmResult::Ok);
+}
+
+class NullQueueRoot : public null_plugin::RootContext {
+public:
+  using null_plugin::RootContext::RootContext;
+
+  void onQueueReady(uint32_t /*token*/) override {
+    g_null_queue_state.events.push_back(std::string(root_id()) + " ready");
+  }
+};
+
+// Takes a queue over and enqueues to the queue of another root while it is being constructed.
+class NullConstructorRoot : public NullQueueRoot {
+public:
+  NullConstructorRoot(uint32_t id, std::string_view root_id) : NullQueueRoot(id, root_id) {
+    registerNullQueue("backlog");
+    const std::string_view item = "item";
+    EXPECT_EQ(null_plugin::proxy_enqueue_shared_queue(g_null_queue_state.owner_token, item.data(),
+                                                      item.size()),
+              WasmResult::Ok);
+    g_null_queue_state.events.emplace_back("constructed");
+  }
+};
+
+// Takes a queue over while it is being deleted.
+class NullDeleteRoot : public NullQueueRoot {
+public:
+  using NullQueueRoot::NullQueueRoot;
+
+  void onDelete() override {
+    registerNullQueue("backlog");
+    g_null_queue_state.events.emplace_back("deleted");
+  }
+};
+
+template <typename Root>
+std::unique_ptr<null_plugin::RootContext> makeNullRoot(uint32_t id, std::string_view root_id) {
+  return std::make_unique<Root>(id, root_id);
+}
+
+RegisterNullVmPluginFactory register_null_queue_test_plugin("null_shared_queue_test_plugin", []() {
+  static NullPluginRegistry registry;
+  registry.root_factories["owner"] = makeNullRoot<NullQueueRoot>;
+  registry.root_factories["constructor"] = makeNullRoot<NullConstructorRoot>;
+  registry.root_factories["delete"] = makeNullRoot<NullDeleteRoot>;
+  return std::make_unique<NullPlugin>(&registry);
+});
+
+class NullQueueContext : public TestContext {
+public:
+  using TestContext::TestContext;
+
+  // NullPlugin passes the path with its terminating NUL.
+  WasmResult getProperty(std::string_view path, std::string *result) override {
+    return TestContext::getProperty(path.substr(0, path.find('\0')), result);
+  }
+};
+
+class NullQueueWasm : public TestWasm {
+public:
+  using TestWasm::TestWasm;
+
+  ContextBase *createRootContext(const std::shared_ptr<PluginBase> &plugin) override {
+    return new NullQueueContext(this, plugin);
+  }
+
+  CallOnThreadFunction callOnThreadFunction() override {
+    return [](const std::function<void()> &f) {
+      g_null_queue_state.events.emplace_back("posted");
+      f();
+    };
+  }
+};
+
+} // namespace
+
+// NullPlugin roots that take a queue over from their constructor and from onDelete(). Notifications
+// posted during construction arrive once the root exists. A deleted root is not notified.
+TEST(SharedQueueOwnership, NullPluginTakeoverLifecycle) {
+  const std::string_view vm_id = "shared-queue-null-vm-id";
+  auto vm = createNullVm();
+  vm->integration() = std::make_unique<TestIntegration>();
+  const auto wasm = std::make_shared<NullQueueWasm>(
+      std::move(vm), std::unordered_map<std::string, std::string>{}, vm_id);
+  ASSERT_TRUE(wasm->load("null_shared_queue_test_plugin", false));
+  ASSERT_TRUE(wasm->initialize());
+  const auto start_root = [&wasm, vm_id](std::string_view root_id) {
+    return wasm->start(std::make_shared<PluginBase>("plugin_name", root_id, vm_id, "null",
+                                                    "plugin_config", false, "plugin_key"));
+  };
+
+  g_null_queue_state = {};
+  auto &events = g_null_queue_state.events;
+  auto *owner = start_root("owner");
+  ASSERT_NE(owner, nullptr);
+  ASSERT_EQ(registerSharedQueueInCall(owner, "owner", &g_null_queue_state.owner_token),
+            WasmResult::Ok);
+  SharedQueueDequeueToken backlog = 0;
+  ASSERT_EQ(registerSharedQueueInCall(owner, "backlog", &backlog), WasmResult::Ok);
+  ASSERT_EQ(owner->enqueueSharedQueue(backlog, "item"), WasmResult::Ok);
+
+  events.clear();
+  ASSERT_NE(start_root("constructor"), nullptr);
+  EXPECT_EQ(events, (std::vector<std::string>{"posted", "posted", "constructed",
+                                              "constructor ready", "owner ready"}));
+
+  auto *deleted = start_root("delete");
+  ASSERT_NE(deleted, nullptr);
+  events.clear();
+  deleted->onDelete();
+  EXPECT_EQ(events, (std::vector<std::string>{"posted", "deleted"}));
+}
+#endif
 
 } // namespace proxy_wasm
